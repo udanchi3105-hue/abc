@@ -1,0 +1,28 @@
+{
+	"$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+	"name": "remotion",
+	"displayName": "Remotion",
+	"version": "4.0.550",
+	"description": "Make videos programmatically. Edit footage, add captions and motion graphics and export in various formats.",
+	"author": {
+		"name": "Remotion",
+		"email": "hi@remotion.dev",
+		"url": "https://remotion.dev"
+	},
+	"homepage": "https://www.remotion.dev/docs/agents/claude-code-plugin",
+	"privacyPolicyUrl": "http://remotion.dev/docs/privacy",
+	"repository": "https://github.com/remotion-dev/claude-code-plugin",
+	"license": "Remotion License",
+	"skills": "./skills/",
+	"keywords": [
+		"remotion",
+		"video",
+		"react",
+		"animation",
+		"composition",
+		"rendering",
+		"ffmpeg",
+		"captions",
+		"audio"
+	]
+}

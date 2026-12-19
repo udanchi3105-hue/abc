@@ -1,0 +1,425 @@
+import {resolveLengthPercentage} from '../background-image-rect';
+
+type TextDecorationLine = 'underline' | 'overline' | 'line-through';
+export type TextDecorationStyle =
+	| 'solid'
+	| 'double'
+	| 'dotted'
+	| 'dashed'
+	| 'wavy';
+
+export type TextDecoration = {
+	lines: TextDecorationLine[];
+	underlineOffset: number | null;
+	underlineThickness: number;
+	doubleUnderlineGap: number;
+	color: string;
+	thickness: number;
+	style: TextDecorationStyle;
+};
+
+const textDecorationLines: TextDecorationLine[] = [
+	'underline',
+	'overline',
+	'line-through',
+];
+
+const currentColorValues = new Set(['currentcolor', 'currentColor']);
+
+const getDefaultTextDecorationThickness = (fontSizePx: number) => {
+	return Math.max(1, Number.isFinite(fontSizePx) ? fontSizePx / 16 : 1);
+};
+
+const getTextDecorationStyle = (style: string): TextDecorationStyle => {
+	if (
+		style === 'double' ||
+		style === 'dotted' ||
+		style === 'dashed' ||
+		style === 'wavy'
+	) {
+		return style;
+	}
+
+	return 'solid';
+};
+
+export const parseTextDecoration = ({
+	onlyBackgroundClipText,
+	style,
+}: {
+	onlyBackgroundClipText: boolean;
+	style: CSSStyleDeclaration;
+}): TextDecoration | null => {
+	const textDecorationStyle = getTextDecorationStyle(
+		style.getPropertyValue('text-decoration-style').trim(),
+	);
+
+	const textDecorationLine = style.getPropertyValue('text-decoration-line');
+	const lineParts = textDecorationLine.split(/\s+/);
+	const lines = textDecorationLines.filter((line) => lineParts.includes(line));
+
+	if (lines.length === 0) {
+		return null;
+	}
+
+	const textDecorationThickness = style.getPropertyValue(
+		'text-decoration-thickness',
+	);
+	const thicknessValue = parseFloat(textDecorationThickness);
+	const thickness =
+		textDecorationThickness.includes('%') ||
+		textDecorationThickness.includes('(')
+			? resolveLengthPercentage({
+					percentageBasis: parseFloat(style.fontSize),
+					value: textDecorationThickness,
+				})
+			: Number.isFinite(thicknessValue)
+				? thicknessValue
+				: getDefaultTextDecorationThickness(parseFloat(style.fontSize));
+
+	if (thickness <= 0) {
+		return null;
+	}
+
+	const offset = style.getPropertyValue('text-underline-offset');
+	let underlineOffset =
+		lines.includes('underline') && offset && offset !== 'auto'
+			? resolveLengthPercentage({
+					percentageBasis: parseFloat(style.fontSize),
+					value: offset,
+				})
+			: null;
+	let underlineThickness = thickness;
+	let doubleUnderlineGap = 1;
+	if (
+		lines.includes('underline') &&
+		(textDecorationStyle === 'solid' || textDecorationStyle === 'double') &&
+		style.getPropertyValue('text-underline-position') === 'auto' &&
+		textDecorationThickness !== 'from-font'
+	) {
+		// Chromium computes the gap before truncating automatic thickness to
+		// whole pixels. Explicit thickness is rounded before computing the gap.
+		const used =
+			textDecorationThickness === 'auto'
+				? Math.max(1, parseFloat(style.fontSize) / 10)
+				: Math.max(1, Math.round(thickness));
+		underlineThickness = Math.floor(used);
+		// Chrome rounds the distance between the two top edges before
+		// truncating the individual strokes to whole pixels.
+		doubleUnderlineGap = Math.round(used) + 1 - underlineThickness;
+		underlineOffset ??= Math.ceil(used / 2);
+	}
+
+	const textDecorationColor = style.getPropertyValue('text-decoration-color');
+
+	return {
+		lines,
+		underlineOffset,
+		color:
+			onlyBackgroundClipText ||
+			!textDecorationColor ||
+			currentColorValues.has(textDecorationColor)
+				? onlyBackgroundClipText
+					? 'black'
+					: style.color
+				: textDecorationColor,
+		thickness,
+		underlineThickness,
+		doubleUnderlineGap,
+		style: textDecorationStyle,
+	};
+};
+
+export const getTextDecorations = ({
+	computedStyle,
+	onlyBackgroundClipText,
+	span,
+}: {
+	computedStyle: CSSStyleDeclaration;
+	onlyBackgroundClipText: boolean;
+	span: Element;
+}) => {
+	const before: TextDecoration[] = [];
+	const after: TextDecoration[] = [];
+	const collect = (style: CSSStyleDeclaration) => {
+		const decoration = parseTextDecoration({onlyBackgroundClipText, style});
+		if (!decoration) return;
+		if (decoration.underlineOffset === null) {
+			after.push(decoration);
+			return;
+		}
+
+		// Paint underlines beneath the glyphs, including negative offsets.
+		// Other lines on the same element keep their original positions and order.
+		before.push({
+			...decoration,
+			thickness: decoration.underlineThickness,
+			lines: ['underline'],
+		});
+		const remaining = decoration.lines.filter((line) => line !== 'underline');
+		if (remaining.length) after.push({...decoration, lines: remaining});
+	};
+
+	collect(computedStyle);
+	let parent = span.parentElement;
+	while (parent) {
+		collect(getComputedStyle(parent));
+		parent = parent.parentElement;
+	}
+
+	return {before, after};
+};
+
+const getTextDecorationY = ({
+	underlineOffset,
+	line,
+	measurements,
+	y,
+	thickness,
+	fontSizePx,
+}: {
+	line: TextDecorationLine;
+	underlineOffset: number | null;
+	measurements: TextMetrics;
+	y: number;
+	thickness: number;
+	fontSizePx: number;
+}) => {
+	const fontAscent =
+		measurements.fontBoundingBoxAscent ||
+		measurements.actualBoundingBoxAscent ||
+		fontSizePx;
+	const fontDescent =
+		measurements.fontBoundingBoxDescent ||
+		measurements.actualBoundingBoxDescent ||
+		fontSizePx * 0.2;
+	const actualAscent = measurements.actualBoundingBoxAscent || fontAscent;
+
+	if (line === 'underline') {
+		if (underlineOffset !== null) {
+			// Chrome rounds half pixels away from zero. CSS positions the top edge,
+			// while the canvas stroke is centered on its path.
+			const offset =
+				Math.sign(underlineOffset) * Math.round(Math.abs(underlineOffset));
+			return y + offset + thickness / 2;
+		}
+
+		return y + Math.max(thickness, fontDescent * 0.4);
+	}
+
+	if (line === 'overline') {
+		return y - fontAscent + thickness / 2;
+	}
+
+	return y - actualAscent * 0.35;
+};
+
+const getTextDecorationLineDashPattern = (
+	style: TextDecorationStyle,
+	thickness: number,
+): number[] => {
+	if (style === 'dashed') {
+		return [thickness * 2, thickness];
+	}
+
+	if (style === 'dotted') {
+		return [thickness, thickness];
+	}
+
+	return [];
+};
+
+const drawWavyTextDecorationLine = ({
+	contextToDraw,
+	endX,
+	lineY,
+	startX,
+	thickness,
+}: {
+	contextToDraw: OffscreenCanvasRenderingContext2D;
+	endX: number;
+	lineY: number;
+	startX: number;
+	thickness: number;
+}) => {
+	// Approximates native wavy rendering with quadratic Bézier curves.
+	// A quadratic curve peaks at half the control point offset, so control
+	// points at 2 * amplitude produce waves that peak at one amplitude.
+	const step = Math.max(2, thickness);
+	const amplitude = step;
+	const halfWavelength = step * 2;
+	const wavelength = halfWavelength * 2;
+
+	// Decorations are drawn per word token. Anchoring the wave phase to an
+	// absolute x grid keeps the wave continuous across adjacent tokens
+	// instead of restarting at every word boundary.
+	const phaseStartX = Math.floor(startX / wavelength) * wavelength;
+
+	contextToDraw.save();
+	contextToDraw.beginPath();
+	contextToDraw.rect(
+		startX,
+		lineY - amplitude - thickness,
+		endX - startX,
+		(amplitude + thickness) * 2,
+	);
+	contextToDraw.clip();
+
+	contextToDraw.beginPath();
+	contextToDraw.moveTo(phaseStartX, lineY);
+
+	let x = phaseStartX;
+	let direction = 1;
+	while (x < endX) {
+		contextToDraw.quadraticCurveTo(
+			x + halfWavelength / 2,
+			lineY + direction * amplitude * 2,
+			x + halfWavelength,
+			lineY,
+		);
+		x += halfWavelength;
+		direction = -direction;
+	}
+
+	contextToDraw.stroke();
+	contextToDraw.restore();
+};
+
+const strokeTextDecorationLine = ({
+	contextToDraw,
+	endX,
+	lineY,
+	startX,
+}: {
+	contextToDraw: OffscreenCanvasRenderingContext2D;
+	endX: number;
+	lineY: number;
+	startX: number;
+}) => {
+	contextToDraw.beginPath();
+	contextToDraw.moveTo(startX, lineY);
+	contextToDraw.lineTo(endX, lineY);
+	contextToDraw.stroke();
+};
+
+export const drawTextDecoration = ({
+	contextToDraw,
+	fontSizePx,
+	measurements,
+	parentRect,
+	textDecorations,
+	token,
+	y,
+}: {
+	contextToDraw: OffscreenCanvasRenderingContext2D;
+	fontSizePx: number;
+	measurements: TextMetrics;
+	parentRect: DOMRect;
+	textDecorations: TextDecoration[];
+	token: {
+		rect: DOMRect;
+	};
+	y: number;
+}) => {
+	if (textDecorations.length === 0) {
+		return;
+	}
+
+	const startX = token.rect.left - parentRect.x;
+	const endX = token.rect.right - parentRect.x;
+
+	if (endX <= startX) {
+		return;
+	}
+
+	contextToDraw.save();
+	contextToDraw.lineCap = 'butt';
+
+	for (const textDecoration of textDecorations) {
+		contextToDraw.strokeStyle = textDecoration.color;
+		contextToDraw.lineWidth = textDecoration.thickness;
+
+		for (const line of textDecoration.lines) {
+			const lineY = getTextDecorationY({
+				underlineOffset: textDecoration.underlineOffset,
+				line,
+				measurements,
+				y,
+				thickness: textDecoration.thickness,
+				fontSizePx,
+			});
+
+			if (
+				line === 'underline' &&
+				textDecoration.underlineOffset !== null &&
+				(textDecoration.style === 'solid' || textDecoration.style === 'double')
+			) {
+				contextToDraw.fillStyle = textDecoration.color;
+				contextToDraw.fillRect(
+					startX,
+					lineY - textDecoration.thickness / 2,
+					endX - startX,
+					textDecoration.thickness,
+				);
+				if (textDecoration.style === 'double') {
+					contextToDraw.fillRect(
+						startX,
+						lineY +
+							textDecoration.thickness / 2 +
+							textDecoration.doubleUnderlineGap,
+						endX - startX,
+						textDecoration.thickness,
+					);
+				}
+
+				continue;
+			}
+
+			if (textDecoration.style === 'wavy') {
+				contextToDraw.setLineDash([]);
+				drawWavyTextDecorationLine({
+					contextToDraw,
+					endX,
+					lineY,
+					startX,
+					thickness: textDecoration.thickness,
+				});
+				continue;
+			}
+
+			if (textDecoration.style === 'double') {
+				contextToDraw.setLineDash([]);
+				strokeTextDecorationLine({
+					contextToDraw,
+					endX,
+					lineY: lineY - textDecoration.thickness,
+					startX,
+				});
+				strokeTextDecorationLine({
+					contextToDraw,
+					endX,
+					lineY: lineY + textDecoration.thickness,
+					startX,
+				});
+				contextToDraw.setLineDash([]);
+				continue;
+			}
+
+			contextToDraw.setLineDash(
+				getTextDecorationLineDashPattern(
+					textDecoration.style,
+					textDecoration.thickness,
+				),
+			);
+			strokeTextDecorationLine({
+				contextToDraw,
+				endX,
+				lineY,
+				startX,
+			});
+			contextToDraw.setLineDash([]);
+		}
+	}
+
+	contextToDraw.restore();
+};

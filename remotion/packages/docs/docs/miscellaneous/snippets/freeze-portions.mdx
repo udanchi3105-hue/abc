@@ -1,0 +1,58 @@
+---
+image: https://remotion.media/docs/generated/articles-docs-miscellaneous-snippets-freeze-portions.png
+title: 'Freeze portions of a sequence'
+sidebar_label: Freeze a portion
+crumb: 'Snippets'
+---
+
+To freeze, and then resume some content, we recommend that you use a [`<Series>`](/docs/series) combined with the [`freeze`](/docs/series#freeze) and [`trimBefore`](/docs/series#trimbefore) props.
+
+In this example, the counter pauses at `0` for 25 frames and at `30` for 50 frames.
+
+```tsx twoslash title="FreezePortion.tsx"
+import {Series, useCurrentFrame} from 'remotion';
+
+const Counter = () => (
+  <div
+    style={{
+      display: 'grid',
+      height: '100%',
+      placeItems: 'center',
+      color: 'white',
+      fontSize: 60,
+    }}
+  >
+    {useCurrentFrame()}
+  </div>
+);
+
+export const FreezePortion = () => (
+  <Series>
+    <Series.Sequence
+      durationInFrames={25}
+      freeze={0}
+    >
+      <Counter />
+    </Series.Sequence>
+    <Series.Sequence
+      durationInFrames={30}
+    >
+      <Counter />
+    </Series.Sequence>
+    <Series.Sequence
+      durationInFrames={50}
+      freeze={30}
+    >
+      <Counter />
+    </Series.Sequence>
+    <Series.Sequence
+      durationInFrames={45}
+      trimBefore={30}
+    >
+      <Counter />
+    </Series.Sequence>
+  </Series>
+);
+```
+
+To keep counting until the composition ends, set `durationInFrames={Infinity}` on the last [`<Series.Sequence>`](/docs/series#durationinframes).

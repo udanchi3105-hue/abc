@@ -1,0 +1,208 @@
+import {getClipTemplate} from './clip-path';
+import type {InsetPaint} from './inset-paint';
+import {appendResourceDefs, createNativeMaskSvg} from './native-mask-svg';
+import {turnSvgIntoDrawable} from './turn-svg-into-drawable';
+import {withScaffoldVisible} from './with-scaffold-visible';
+
+const createInsetDrawable = ({
+	clipPath,
+	fill,
+	...layout
+}: Omit<Parameters<typeof createNativeMaskSvg>[0], 'paintCapturePadding'> & {
+	clipPath: string;
+	fill: InsetPaint | null;
+}) => {
+	const {svg, target} = createNativeMaskSvg({
+		...layout,
+		paintCapturePadding: null,
+	});
+	if (fill !== null) {
+		target.replaceChildren(...fill.children);
+		target.style.backgroundColor = fill.background;
+	}
+
+	target.style.clipPath = clipPath;
+	return turnSvgIntoDrawable(svg, fill?.fontSources ?? null, null);
+};
+
+const copyGeometry = (original: SVGElement, child: SVGElement) => {
+	const style = getComputedStyle(original);
+	const geometry =
+		original instanceof SVGUseElement
+			? ['x', 'y']
+			: original instanceof SVGRectElement
+				? ['x', 'y', 'width', 'height', 'rx', 'ry']
+				: original instanceof SVGCircleElement
+					? ['cx', 'cy', 'r']
+					: original instanceof SVGEllipseElement
+						? ['cx', 'cy', 'rx', 'ry']
+						: [];
+	for (const property of geometry) {
+		child.style.setProperty(
+			property,
+			style.getPropertyValue(property),
+			'important',
+		);
+	}
+};
+
+// Keep the original resource viewport and let the native HTML clipping driver
+// interpret its geometry, visibility and reflected contours.
+export const createSvgClipMask = ({
+	ownerDocument,
+	fill,
+	resource,
+	maskRect,
+	precomposeRect,
+	referenceRect,
+	width,
+	height,
+	scale,
+}: {
+	ownerDocument: Document;
+	resource: SVGClipPathElement | string;
+	fill: InsetPaint | null;
+	maskRect: DOMRect;
+	precomposeRect: DOMRect;
+	referenceRect: DOMRect;
+	width: number;
+	height: number;
+	scale: number;
+}) => {
+	if (typeof resource === 'string') {
+		return createInsetDrawable({
+			ownerDocument,
+			maskRect,
+			precomposeRect,
+			referenceRect,
+			width,
+			height,
+			scale,
+			clipPath: resource,
+			fill,
+		});
+	}
+
+	const namespace = 'http://www.w3.org/2000/svg';
+	// Firefox does not apply CSS zoom to clip path user units, so the layout
+	// is scaled explicitly and the clip path gets a matching transform.
+	const scaleRect = (rect: DOMRect) =>
+		new DOMRect(
+			rect.x * scale,
+			rect.y * scale,
+			rect.width * scale,
+			rect.height * scale,
+		);
+	const {svg, target} = createNativeMaskSvg({
+		ownerDocument: resource.ownerDocument,
+		paintCapturePadding: null,
+		maskRect: scaleRect(maskRect),
+		precomposeRect: scaleRect(precomposeRect),
+		referenceRect: scaleRect(referenceRect),
+		width,
+		height,
+		scale: 1,
+	});
+	if (fill) {
+		target.replaceChildren(...fill.children);
+		target.style.backgroundColor = fill.background;
+	}
+
+	target.style.clipPath = 'url(#remotion-svg-clip)';
+
+	const clip = resource.cloneNode(true) as SVGClipPathElement;
+	clip.id = 'remotion-svg-clip';
+	if (resource.clipPathUnits.animVal !== 2) {
+		clip.setAttribute(
+			'transform',
+			`scale(${scale}) ${resource.getAttribute('transform') ?? ''}`,
+		);
+	}
+
+	const defs = resource.ownerDocument.createElementNS(namespace, 'defs');
+	const templates = new Map<SVGGeometryElement, string>();
+	const originals = Array.from(resource.children);
+	withScaffoldVisible(resource, () => {
+		for (let i = 0; i < originals.length; i++) {
+			const original = originals[i] as SVGElement;
+			const style = getComputedStyle(original);
+			const child = clip.children[i] as SVGElement;
+			child.style.clipRule = style.clipRule;
+			child.style.display = style.display;
+			child.style.visibility = style.visibility;
+			copyGeometry(original, child);
+			if (original instanceof SVGUseElement) {
+				const template = getClipTemplate(original);
+				child.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+				child.removeAttribute('href');
+				if (!template) continue;
+				// Keep instance offsets and transforms on the use. Its source is outside
+				// the isolated mask, so give each referenced shape a local definition.
+				let id = templates.get(template);
+				if (!id) {
+					const shape = template.cloneNode(false) as SVGGeometryElement;
+					id = `remotion-clip-shape-${templates.size}`;
+					shape.id = id;
+					copyGeometry(template, shape);
+					shape.style.display = getComputedStyle(template).display;
+					defs.appendChild(shape);
+					templates.set(template, id);
+				}
+
+				child.setAttribute('href', '#' + id);
+			}
+		}
+	});
+
+	defs.appendChild(clip);
+	appendResourceDefs(svg, defs, resource.ownerSVGElement);
+
+	return turnSvgIntoDrawable(svg, fill?.fontSources ?? null, null);
+};
+
+// WebKit uses different edge coverage for curves on accelerated canvases.
+// Rasterize the fill on a readback surface and keep its horizontal origin.
+// Rebasing a rotated ellipse can change the coverage of a boundary pixel.
+export const drawWebKitClipFill = ({
+	context,
+	image,
+	left,
+	top,
+}: {
+	context: OffscreenCanvasRenderingContext2D;
+	image: HTMLImageElement;
+	left: number;
+	top: number;
+}) => {
+	const {width, height} = image;
+	if (
+		!Number.isInteger(left) ||
+		!Number.isInteger(top) ||
+		left < 0 ||
+		left + width > 16384 ||
+		height > 16384 ||
+		(left + width) * height > 16 * 1024 ** 2
+	)
+		return false;
+	const surface = new OffscreenCanvas(left + width, height);
+	try {
+		const raster = surface.getContext('2d', {willReadFrequently: true});
+		if (!raster) return false;
+		raster.drawImage(image, left, 0);
+		context.drawImage(
+			surface,
+			left,
+			0,
+			width,
+			height,
+			left,
+			top,
+			width,
+			height,
+		);
+		return true;
+	} finally {
+		surface.width = 0;
+		surface.height = 0;
+	}
+};

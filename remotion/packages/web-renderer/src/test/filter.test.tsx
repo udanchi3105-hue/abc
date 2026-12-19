@@ -1,0 +1,358 @@
+import {expect, test} from 'vitest';
+import {calculateTransforms} from '../drawing/calculate-transforms';
+import {drawCssFilterImage} from '../drawing/css-filter-image';
+import {applySvgFilterToPrecomposedCanvas} from '../drawing/handle-filter';
+import {
+	getSvgFilterGeometry,
+	rebaseSvgFilter,
+} from '../drawing/svg-filter-geometry';
+import {renderStillOnWeb} from '../render-still-on-web';
+import {expectNativePixels} from './expect-native-pixels';
+import {
+	cssFilterGrid,
+	filter,
+	filteredGroup,
+	nestedBlur,
+} from './fixtures/filter';
+import '../symbol-dispose';
+import {filterContainingBlockReference} from './fixtures/filter-containing-block';
+import {
+	svgFilterContainingBlockReference,
+	svgFilterReference,
+	svgFilterExpandedReference,
+	svgFilterBoundingBoxReference,
+	svgFilterFractionalReference,
+	svgFilterOffsetReference,
+	compactShadowGraphs,
+	svgFilterReviewReference,
+} from './fixtures/svg-filter-reference';
+import {captureNativeReference, countNativePixels} from './native-reference';
+import {testCompositions, testImage} from './utils';
+
+test('should render filter', async () => {
+	const blob = await (
+		await renderStillOnWeb({
+			licenseKey: 'free-license',
+			composition: filter,
+			frame: 0,
+			inputProps: {},
+		})
+	).blob({format: 'png'});
+
+	await testImage({blob, testId: 'filter'});
+});
+
+test('renders SVG filter regions, offsets and fractional bounds', async (t) => {
+	if (
+		t.task.file.projectName === 'firefox' ||
+		!('filter' in CanvasRenderingContext2D.prototype)
+	) {
+		t.skip();
+		return;
+	}
+
+	await testCompositions({
+		scale: null,
+		cases: [
+			svgFilterReference,
+			svgFilterExpandedReference,
+			svgFilterBoundingBoxReference,
+			svgFilterFractionalReference,
+			svgFilterOffsetReference,
+			svgFilterReviewReference,
+		].map((composition) => ({composition, frame: 1})),
+		columns: 2,
+		testId: 'svg-filter-regions',
+	});
+});
+
+test('SVG filter surfaces release bitmap storage (KINO-7772)', () => {
+	const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+	svg.innerHTML =
+		'<filter id="filter-disposal" filterUnits="userSpaceOnUse" x="-2" y="-2" width="14" height="14"><feGaussianBlur stdDeviation="1" /></filter>';
+	document.body.append(svg);
+	try {
+		const source = new OffscreenCanvas(10, 10);
+		const layer = applySvgFilterToPrecomposedCanvas({
+			source,
+			scale: 1,
+			sourceRect: new DOMRect(0, 0, 10, 10),
+			filter: 'url(#filter-disposal)',
+			ownerDocument: document,
+		});
+		const clone = document.querySelector('[id^="remotion-filter-"]')!;
+		expect(clone).not.toBeNull();
+		layer![Symbol.dispose]();
+		expect(clone.isConnected).toBe(false);
+		expect(layer!.canvas.width).toBe(0);
+		expect(layer!.canvas.height).toBe(0);
+	} finally {
+		svg.remove();
+	}
+});
+
+test('retains CSS and SVG filter containing blocks', async (t) => {
+	if (!('filter' in OffscreenCanvasRenderingContext2D.prototype)) {
+		t.skip();
+		return;
+	}
+
+	await testCompositions({
+		scale: null,
+		cases: [
+			svgFilterContainingBlockReference,
+			filterContainingBlockReference,
+		].map((composition) => ({composition, frame: 1})),
+		columns: 2,
+		testId: 'filter-containing-blocks',
+	});
+});
+
+// PR #13037: capture must preserve geometry and restore the authored priority.
+test('preserves SVG filter containing-block geometry and priority during capture', () => {
+	const root = document.createElement('div');
+	root.style.cssText = 'position:fixed;left:0;top:0;width:400px;height:200px';
+	const parent = document.createElement('div');
+	parent.style.cssText = 'margin-left:100px;width:100px;height:80px';
+	parent.style.setProperty(
+		'filter',
+		'url(#containing-block-restore)',
+		'important',
+	);
+	const child = document.createElement('div');
+	child.style.cssText =
+		'position:absolute;left:10px;top:10px;width:20px;height:20px';
+	parent.append(child);
+	root.append(parent);
+	document.body.append(root);
+	const authored = parent.style.getPropertyValue('filter');
+	const before = child.getBoundingClientRect().toJSON();
+	try {
+		{
+			using capture = calculateTransforms({
+				textMeasurement: null,
+				element: parent,
+				rootElement: root,
+				transformStyleCache: new WeakMap(),
+				isolated: false,
+			});
+			expect(capture.precompositing.needsFilterPrecompositing).not.toBeNull();
+			expect(child.getBoundingClientRect().toJSON()).toEqual(before);
+		}
+
+		expect(parent.style.getPropertyValue('filter')).toBe(authored);
+		expect(parent.style.getPropertyPriority('filter')).toBe('important');
+	} finally {
+		root.remove();
+	}
+});
+
+// PR #13037: capture must preserve geometry and restore the authored priority.
+test('preserves filter containing-block geometry and priority during capture', () => {
+	const root = document.createElement('div');
+	root.style.cssText = 'position:fixed;left:0;top:0;width:400px;height:200px';
+	const parent = document.createElement('div');
+	parent.style.cssText = 'margin-left:100px;width:100px;height:80px';
+	parent.style.setProperty(
+		'filter',
+		'drop-shadow(0px 0px 0px red)',
+		'important',
+	);
+	const child = document.createElement('div');
+	child.style.cssText =
+		'position:absolute;left:10px;top:10px;width:20px;height:20px';
+	parent.append(child);
+	root.append(parent);
+	document.body.append(root);
+	const authored = parent.style.getPropertyValue('filter');
+	const before = child.getBoundingClientRect().toJSON();
+	try {
+		{
+			using capture = calculateTransforms({
+				textMeasurement: null,
+				element: parent,
+				rootElement: root,
+				transformStyleCache: new WeakMap(),
+				isolated: false,
+			});
+			expect(capture.precompositing.needsFilterPrecompositing).not.toBeNull();
+			expect(child.getBoundingClientRect().toJSON()).toEqual(before);
+		}
+
+		expect(parent.style.getPropertyValue('filter')).toBe(authored);
+		expect(parent.style.getPropertyPriority('filter')).toBe('important');
+	} finally {
+		root.remove();
+	}
+});
+
+test('paints SVG shadows outside the source at export scale', async (t) => {
+	if (!('filter' in CanvasRenderingContext2D.prototype)) {
+		t.skip();
+		return;
+	}
+
+	for (const scale of [1, 2])
+		await expectNativePixels({
+			composition: compactShadowGraphs,
+			frame: 0,
+			scale,
+		});
+});
+
+test('keeps color operations in order around an SVG shadow', async (t) => {
+	if (!('filter' in CanvasRenderingContext2D.prototype)) {
+		t.skip();
+		return;
+	}
+
+	const filters = [
+		'invert(1)',
+		'opacity(0.5)',
+		'brightness(0.8)',
+		'grayscale(1)',
+	];
+	const composition = {
+		id: 'shadow-color-order',
+		width: 480,
+		height: 240,
+		fps: 30,
+		durationInFrames: 1,
+		component: () => (
+			<div
+				style={{
+					position: 'relative',
+					width: 480,
+					height: 240,
+					backgroundColor: 'white',
+				}}
+			>
+				<svg width={0} height={0} style={{position: 'absolute'}}>
+					<defs>
+						<filter
+							id="ordered-shadow"
+							x="-40%"
+							y="-40%"
+							width="180%"
+							height="180%"
+							colorInterpolationFilters="sRGB"
+						>
+							<feDropShadow
+								dx={12}
+								dy={8}
+								stdDeviation={0}
+								floodColor="blue"
+								floodOpacity={0.5}
+							/>
+						</filter>
+					</defs>
+				</svg>
+				{filters.map((effect, row) =>
+					[
+						effect + ' url(#ordered-shadow)',
+						'url(#ordered-shadow) ' + effect,
+						effect + ' url(#ordered-shadow) invert(1)',
+					].map((effectList, column) => (
+						<div
+							key={effectList}
+							style={{
+								position: 'absolute',
+								left: column * 160 + 20,
+								top: row * 60 + 6,
+								width: 112,
+								height: 40,
+								backgroundColor: '#e35a12',
+								filter: effectList,
+							}}
+						/>
+					)),
+				)}
+			</div>
+		),
+	};
+	await expectNativePixels({composition, frame: 0, scale: 1});
+	expect(document.querySelector('[id^="remotion-backdrop-color-"]')).toBeNull();
+});
+
+test('scales SVG shadow offsets, blur radii and primitive bounds without editing the source', () => {
+	const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+	svg.innerHTML =
+		'<filter id="scaled-shadow" filterUnits="userSpaceOnUse" x="-10" y="-20" width="100" height="90"><feDropShadow dx="-3" dy="7" stdDeviation="2 4" x="-6" y="-8" width="80" height="60"/></filter>';
+	document.body.append(svg);
+	try {
+		const read = (filterList = 'url(#scaled-shadow)') =>
+			getSvgFilterGeometry({
+				filter: filterList,
+				ownerDocument: document,
+				width: 80,
+				height: 50,
+			});
+		expect(read('blur(2px) url(#scaled-shadow)')).toBeNull();
+		expect(read('url(#scaled-shadow) drop-shadow(2px 2px red)')).toBeNull();
+		expect(read('url(#scaled-shadow) url(#scaled-shadow)')).toBeNull();
+		const source = svg.querySelector('feDropShadow')!;
+		const original = source.outerHTML;
+		using _layer = rebaseSvgFilter({
+			geometry: read()!,
+			scale: 2,
+			ownerDocument: document,
+		});
+		const clone = document.querySelector(
+			'[id^="remotion-filter-"] feDropShadow',
+		)!;
+		expect(
+			['dx', 'dy', 'stdDeviation', 'x', 'y', 'width', 'height'].map((k) =>
+				clone.getAttribute(k),
+			),
+		).toEqual(['-6', '14', '4 8', '8', '24', '160', '120']);
+		expect(source.outerHTML).toBe(original);
+		source.setAttribute('x', '10%');
+		expect(read()).toBeNull();
+	} finally {
+		svg.remove();
+	}
+});
+
+test.for([cssFilterGrid, filteredGroup, nestedBlur])(
+	'matches native CSS filters without canvas filters ($id)',
+	async (composition, t) => {
+		if ('filter' in OffscreenCanvasRenderingContext2D.prototype) {
+			t.skip();
+			return;
+		}
+
+		const reference = await captureNativeReference(composition, 0, {
+			omitBackground: false,
+		});
+		const actual = await (
+			await renderStillOnWeb({
+				composition,
+				frame: 0,
+				licenseKey: 'free-license',
+				inputProps: {},
+				allowHtmlInCanvas: false,
+			})
+		).blob({format: 'png'});
+		expect((await countNativePixels(reference, actual)).mismatchedPixels).toBe(
+			0,
+		);
+	},
+);
+
+test('cancelling CSS filter encoding leaves the original layer intact', async () => {
+	const context = new OffscreenCanvas(32, 32).getContext('2d')!;
+	context.fillStyle = 'red';
+	context.fillRect(0, 0, 32, 32);
+	const controller = new AbortController();
+	const painting = drawCssFilterImage({
+		filter: 'invert(1)',
+		ownerDocument: document,
+		context,
+		signal: controller.signal,
+	});
+	controller.abort();
+	await expect(painting).rejects.toThrow();
+	expect(Array.from(context.getImageData(0, 0, 1, 1).data)).toEqual([
+		255, 0, 0, 255,
+	]);
+});
